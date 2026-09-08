@@ -237,56 +237,105 @@ function collectCteNames(tokens: Token[]): Set<string> {
   return names;
 }
 
+const FROM_TERMINATORS = new Set([
+  'where', 'group', 'having', 'window', 'order', 'limit',
+  'qualify', 'union', 'intersect', 'except', 'join',
+]);
+
+function validateTarget(
+  target: Token | undefined,
+  following: Token | undefined,
+  origin: string,
+  allowed: Set<string>,
+  cteNames: Set<string>,
+  found: Set<string>,
+): void {
+  if (!target) {
+    throw new SqlGuardError(`${origin} has no target`, 'unknown_relation');
+  }
+  if (target.kind === 'punct' && target.value === '(') return; // subquery
+  if (target.kind === 'string') {
+    throw new SqlGuardError('reading from a file path is not allowed', 'unknown_relation');
+  }
+  if (target.kind !== 'word') {
+    throw new SqlGuardError(
+      `unexpected ${origin} target ${JSON.stringify(target.value)}`,
+      'unknown_relation',
+    );
+  }
+
+  // A qualified name (main.proteins, other_db.schema.table) is never allowed.
+  if (following?.kind === 'punct' && following.value === '.') {
+    throw new SqlGuardError(
+      `qualified relation names are not allowed: ${target.value}.*`,
+      'unknown_relation',
+    );
+  }
+
+  // A table function such as range(10) is a call, not a relation we can allowlist.
+  if (following?.kind === 'punct' && following.value === '(') {
+    throw new SqlGuardError(`table function ${target.value} is not allowed`, 'forbidden_function');
+  }
+
+  if (cteNames.has(target.lower)) return;
+  if (!allowed.has(target.lower)) {
+    throw new SqlGuardError(
+      `relation ${target.value} is not queryable; allowed: ${[...allowed].join(', ')}`,
+      'unknown_relation',
+    );
+  }
+  found.add(target.lower);
+}
+
 /**
  * Every FROM/JOIN target must be an allowed view, a CTE, or a parenthesised subquery.
+ * This includes comma-separated relations in FROM clauses.
  * This is what stops reading a file path, a table function, or a qualified name that
  * reaches into another schema or attached database.
  */
 function collectRelations(tokens: Token[], allowed: Set<string>, cteNames: Set<string>): string[] {
   const found = new Set<string>();
+  const fromDepths = new Set<number>();
+  let parenDepth = 0;
 
-  for (const [index, token] of tokens.entries()) {
-    if (token.kind !== 'word') continue;
-    if (token.lower !== 'from' && token.lower !== 'join') continue;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const token = tokens[index]!;
 
-    const target = tokens[index + 1];
-    if (!target) {
-      throw new SqlGuardError(`${token.value.toUpperCase()} has no target`, 'unknown_relation');
-    }
-    if (target.kind === 'punct' && target.value === '(') continue; // subquery
-    if (target.kind === 'string') {
-      throw new SqlGuardError('reading from a file path is not allowed', 'unknown_relation');
-    }
-    if (target.kind !== 'word') {
-      throw new SqlGuardError(
-        `unexpected ${token.value.toUpperCase()} target ${JSON.stringify(target.value)}`,
-        'unknown_relation',
-      );
-    }
-
-    const following = tokens[index + 2];
-
-    // A qualified name (main.proteins, other_db.schema.table) is never allowed.
-    if (following?.kind === 'punct' && following.value === '.') {
-      throw new SqlGuardError(
-        `qualified relation names are not allowed: ${target.value}.*`,
-        'unknown_relation',
-      );
+    if (token.kind === 'punct') {
+      if (token.value === '(') {
+        parenDepth += 1;
+        continue;
+      }
+      if (token.value === ')') {
+        for (const d of fromDepths) {
+          if (d >= parenDepth) fromDepths.delete(d);
+        }
+        parenDepth = Math.max(0, parenDepth - 1);
+        continue;
+      }
+      if (token.value === ',' && fromDepths.has(parenDepth)) {
+        validateTarget(tokens[index + 1], tokens[index + 2], 'FROM', allowed, cteNames, found);
+        continue;
+      }
     }
 
-    // A table function such as range(10) is a call, not a relation we can allowlist.
-    if (following?.kind === 'punct' && following.value === '(') {
-      throw new SqlGuardError(`table function ${target.value} is not allowed`, 'forbidden_function');
-    }
+    if (token.kind === 'word') {
+      if (token.lower === 'from') {
+        fromDepths.add(parenDepth);
+        validateTarget(tokens[index + 1], tokens[index + 2], 'FROM', allowed, cteNames, found);
+        continue;
+      }
 
-    if (cteNames.has(target.lower)) continue;
-    if (!allowed.has(target.lower)) {
-      throw new SqlGuardError(
-        `relation ${target.value} is not queryable; allowed: ${[...allowed].join(', ')}`,
-        'unknown_relation',
-      );
+      if (token.lower === 'join') {
+        fromDepths.delete(parenDepth);
+        validateTarget(tokens[index + 1], tokens[index + 2], 'JOIN', allowed, cteNames, found);
+        continue;
+      }
+
+      if (fromDepths.has(parenDepth) && FROM_TERMINATORS.has(token.lower)) {
+        fromDepths.delete(parenDepth);
+      }
     }
-    found.add(target.lower);
   }
 
   return [...found];

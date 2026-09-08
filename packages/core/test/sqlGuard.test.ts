@@ -51,6 +51,19 @@ describe('guardSql: statements it accepts', () => {
     ]);
   });
 
+  it('accepts comma-separated allowed views in FROM', () => {
+    const result = guardSql(`
+      SELECT o.gene, s.start_residue
+      FROM v_protein_overview o, v_low_confidence_segments s
+      WHERE s.accession = o.accession
+      LIMIT 5
+    `);
+    expect(result.relations.sort()).toEqual([
+      'v_low_confidence_segments',
+      'v_protein_overview',
+    ]);
+  });
+
   it('accepts a subquery in FROM', () => {
     expect(() =>
       guardSql('SELECT * FROM (SELECT gene FROM v_protein_overview) t LIMIT 5'),
@@ -136,6 +149,12 @@ describe('guardSql: statements it rejects', () => {
       'SELECT * FROM v_protein_overview JOIN proteins USING (accession)',
       'unknown_relation',
     );
+  });
+
+  it('rejects comma-separated joins onto disallowed relations', () => {
+    expectRejected('SELECT * FROM v_protein_overview, proteins', 'unknown_relation');
+    expectRejected('SELECT * FROM v_protein_overview a, annotations b', 'unknown_relation');
+    expectRejected('SELECT * FROM (SELECT 1 FROM v_protein_overview) a, proteins b', 'unknown_relation');
   });
 
   it('does not let a quoted identifier launder a table name', () => {

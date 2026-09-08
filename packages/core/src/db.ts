@@ -5,6 +5,9 @@ import { config } from './config.ts';
 
 export interface Db {
   readonly connection: DuckDBConnection;
+  readonly instance: DuckDBInstance;
+  /** Creates an isolated connection to the same DuckDB instance. */
+  createConnection(): Promise<DuckDBConnection>;
   /** Run a statement, discard the result. */
   exec(sql: string, params?: unknown[]): Promise<void>;
   /** Run a query and return plain JS row objects (BigInt/date values normalised). */
@@ -49,6 +52,10 @@ export async function openDb(options: OpenOptions = {}): Promise<Db> {
 
   const db: Db = {
     connection,
+    instance,
+    async createConnection() {
+      return instance.connect();
+    },
     async exec(sql, params) {
       if (params && params.length > 0) await connection.run(sql, params as never);
       else await connection.run(sql);
@@ -99,7 +106,7 @@ export function normaliseValue(value: unknown): unknown {
   return value;
 }
 
-function normaliseRow(row: Record<string, unknown>): Record<string, unknown> {
+export function normaliseRow(row: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const [key, value] of Object.entries(row)) out[key] = normaliseValue(value);
   return out;

@@ -11,10 +11,18 @@ export interface ParsedResidue {
   residueIndex: number;
   aminoAcid: string;
   plddt: number;
+  chain?: string;
 }
 
 export interface ParsedStructure {
   residues: ParsedResidue[];
+}
+
+export interface ParseCifOptions {
+  /** Target chain to extract. If omitted, defaults to the first chain encountered in the file. */
+  chain?: string;
+  /** Whether to populate the chain field on output residues. Defaults to false. */
+  includeChain?: boolean;
 }
 
 const THREE_TO_ONE: Record<string, string> = {
@@ -62,21 +70,28 @@ function tokenise(line: string): string[] {
  *
  * Residue identity comes from the CA atom where present (every standard residue has
  * one); glycine and any residue missing a CA fall back to the first atom seen, and the
- * pLDDT is averaged across that residue's atoms. AlphaFold writes an identical value on
- * every atom of a residue, so the average is exact in practice and robust if that ever
- * changes.
+ * pLDDT is averaged across that residue's atoms.
+ *
+ * Line scanning is in-place to prevent allocating millions of string objects on multi-MB files,
+ * and chains are isolated to prevent residues in multimer complexes from colliding across chains.
  */
-export function parseCifPlddt(cif: string): ParsedStructure {
-  const lines = cif.split('\n');
+export function parseCifPlddt(cif: string, options: ParseCifOptions = {}): ParsedStructure {
   const columns: string[] = [];
   let inHeader = false;
   let inData = false;
+  let targetChain: string | undefined = options.chain;
 
   // residueIndex -> accumulator
-  const acc = new Map<number, { aa: string; sum: number; count: number; ca?: number }>();
+  const acc = new Map<number, { aa: string; sum: number; count: number; ca?: number; chain: string }>();
 
-  for (const rawLine of lines) {
-    const line = rawLine.replace(/\r$/, '');
+  let lineStart = 0;
+  while (lineStart < cif.length) {
+    let lineEnd = cif.indexOf('\n', lineStart);
+    if (lineEnd === -1) lineEnd = cif.length;
+    let line = cif.slice(lineStart, lineEnd);
+    lineStart = lineEnd + 1;
+
+    if (line.endsWith('\r')) line = line.slice(0, -1);
     const trimmed = line.trim();
 
     if (!inData) {
@@ -104,6 +119,12 @@ export function parseCifPlddt(cif: string): ParsedStructure {
         return idx === -1 ? undefined : tokens[idx];
       };
 
+      const chain = get('label_asym_id') ?? get('auth_asym_id') ?? 'A';
+      if (targetChain === undefined) {
+        targetChain = chain;
+      }
+      if (chain !== targetChain) continue;
+
       const seqRaw = get('label_seq_id') ?? get('auth_seq_id');
       const bRaw = get('B_iso_or_equiv');
       const compRaw = get('label_comp_id') ?? get('auth_comp_id');
@@ -116,7 +137,7 @@ export function parseCifPlddt(cif: string): ParsedStructure {
 
       let entry = acc.get(residueIndex);
       if (!entry) {
-        entry = { aa: threeToOne(compRaw), sum: 0, count: 0 };
+        entry = { aa: threeToOne(compRaw), sum: 0, count: 0, chain };
         acc.set(residueIndex, entry);
       }
       entry.sum += plddt;
@@ -131,6 +152,7 @@ export function parseCifPlddt(cif: string): ParsedStructure {
       residueIndex,
       aminoAcid: e.aa,
       plddt: round2(e.ca ?? e.sum / e.count),
+      ...(options.includeChain ? { chain: e.chain } : {}),
     }));
 
   return { residues };

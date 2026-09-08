@@ -36,7 +36,10 @@ export async function ingestAccession(
 
   if (!force) {
     const existing = await db.one<{ n: number }>(
-      'SELECT count(*) AS n FROM proteins WHERE accession = ?',
+      `SELECT count(*) AS n
+         FROM proteins p
+         JOIN confidence_summary c USING (accession)
+        WHERE p.accession = ?`,
       [accession],
     );
     if ((existing?.n ?? 0) > 0) return { accession, outcome: 'skipped' };
@@ -77,10 +80,17 @@ export async function ingestAccession(
       await store.put(objectKey, cif, 'chemical/x-mmcif');
     }
 
-    await writeProtein(db, accession, prediction, residues.length, objectKey);
-    await writeResidues(db, accession, residues);
-    await writeSummary(db, summary);
-    await writeSegments(db, accession, segments);
+    await db.exec('BEGIN TRANSACTION');
+    try {
+      await writeProtein(db, accession, prediction, residues.length, objectKey);
+      await writeResidues(db, accession, residues);
+      await writeSummary(db, summary);
+      await writeSegments(db, accession, segments);
+      await db.exec('COMMIT');
+    } catch (writeError) {
+      await db.exec('ROLLBACK');
+      throw writeError;
+    }
 
     return {
       accession,
